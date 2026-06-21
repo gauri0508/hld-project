@@ -368,6 +368,8 @@ Screenshots demonstrating the working application live in `docs/screenshots/`.
 | 8 | Cache routing for a prefix (`/cache/debug`) | `docs/screenshots/08-cache-debug.png` |
 | 9 | Performance stats (`/stats`) | `docs/screenshots/09-stats.png` |
 
+![Dataset loaded](docs/screenshots/01-dataset-loaded.png)
+![Consistent-hashing logs](docs/screenshots/02-consistent-hashing-logs.png)
 ![Suggestions](docs/screenshots/03-suggestions.png)
 ![Search response](docs/screenshots/04-search-response.png)
 ![Trending](docs/screenshots/05-trending.png)
