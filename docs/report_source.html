@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Search Typeahead System — Project Report</title>
+<style>
+  @page { size: A4; margin: 16mm 15mm; }
+  * { box-sizing: border-box; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body {
+    font-family: "Helvetica Neue", Arial, sans-serif;
+    color: #1f2933; font-size: 10.5pt; line-height: 1.5; margin: 0;
+  }
+  h1 { font-size: 23pt; color: #1f4e79; margin: 0 0 2pt; }
+  h2 { font-size: 14pt; color: #1f4e79; border-bottom: 2px solid #d9eaf7;
+       padding-bottom: 3px; margin: 22px 0 8px; page-break-after: avoid; }
+  h3 { font-size: 11.5pt; color: #2563eb; margin: 14px 0 4px; page-break-after: avoid; }
+  p { margin: 6px 0; }
+  ul, ol { margin: 6px 0; padding-left: 20px; }
+  li { margin: 3px 0; }
+  code { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 9pt;
+         background: #f4f6f8; padding: 1px 4px; border-radius: 3px; }
+  pre { background: #f4f6f8; border: 1px solid #e4e7eb; border-radius: 6px;
+        padding: 9px 11px; font-family: "SF Mono", Menlo, Consolas, monospace;
+        font-size: 8.6pt; line-height: 1.4; overflow-x: auto; white-space: pre-wrap; }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 9.3pt; }
+  th, td { border: 1px solid #cbd2d9; padding: 5px 8px; text-align: left; vertical-align: top; }
+  th { background: #d9eaf7; }
+  .subtitle { color: #52606d; font-size: 11pt; margin: 2px 0 0; }
+  .meta { color: #7b8794; font-size: 9pt; margin-top: 6px; }
+  .section { page-break-inside: avoid; }
+  figure { margin: 10px 0; page-break-inside: avoid; }
+  figure img { width: 100%; border: 1px solid #cbd2d9; border-radius: 4px; }
+  figcaption { font-size: 8.6pt; color: #7b8794; margin-top: 3px; }
+  .two { display: flex; gap: 10px; }
+  .two figure { flex: 1; margin: 6px 0; }
+  .note { background: #fff8e6; border: 1px solid #f0d98c; border-radius: 6px;
+          padding: 8px 11px; font-size: 9.3pt; }
+  /* CSS architecture diagram */
+  .arch { border: 1px solid #cbd2d9; border-radius: 8px; padding: 12px; background: #fbfdff; }
+  .layer { text-align: center; margin: 4px 0; }
+  .box { display: inline-block; border: 1.5px solid #3b82f6; background: #eef4ff;
+         border-radius: 6px; padding: 6px 10px; font-size: 9pt; margin: 3px; }
+  .box .t { font-weight: 700; color: #1f4e79; display: block; }
+  .box .s { color: #52606d; font-size: 8pt; }
+  .store { border-color: #188038; background: #e7f6ec; }
+  .store .t { color: #166534; }
+  .arrow { text-align: center; color: #7b8794; font-size: 12pt; line-height: 1; margin: 0; }
+  .row { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+  .pagebreak { page-break-before: always; }
+</style>
+</head>
+<body>
+
+<h1>Search Typeahead System</h1>
+<p class="subtitle">Project Report — backend data-system design for a search autocomplete service</p>
+<p class="meta">Stack: Python + FastAPI (backend), HTML/CSS/JavaScript (frontend), SQLite (primary store).
+Dataset: 249,770 query–count pairs. All figures in this report are measured on the running system.</p>
+
+<p>The system suggests popular search queries as the user types, records submitted
+searches, ranks suggestions by popularity and recency, serves reads from a
+<b>distributed cache routed by consistent hashing</b>, and persists counts through a
+<b>batched</b> writer. This report covers the five required areas: architecture,
+dataset, API, design choices &amp; trade-offs, and performance.</p>
+
+<!-- ============================================================ -->
+<h2>1. Architecture</h2>
+
+<div class="arch">
+  <div class="layer"><span class="box"><span class="t">Browser UI</span>
+    <span class="s">debounced typeahead · keyboard nav · trending · loading/error states</span></span></div>
+  <p class="arrow">&#8595; HTTP (JSON)</p>
+  <div class="layer"><span class="box"><span class="t">FastAPI application&nbsp;&nbsp;(app/main.py)</span>
+    <span class="s">GET /suggest&nbsp;·&nbsp;POST /search&nbsp;·&nbsp;GET /trending&nbsp;·&nbsp;GET /cache/debug&nbsp;·&nbsp;GET /stats</span></span></div>
+  <p class="arrow">&#8595;</p>
+  <div class="layer"><span class="box"><span class="t">SuggestionService&nbsp;&nbsp;(app/suggest.py)</span>
+    <span class="s">read path: cache &#8594; store &#8594; rank&nbsp;&nbsp;|&nbsp;&nbsp;write path: record recency + enqueue</span></span></div>
+  <p class="arrow">&#8595;</p>
+  <div class="row">
+    <span class="box"><span class="t">DistributedCache</span><span class="s">consistent-hash ring (150 vnodes/node)<br>cache-0 · cache-1 · cache-2 · cache-3<br>each: TTL + LRU</span></span>
+    <span class="box store"><span class="t">SQLite primary store</span><span class="s">query (PK), count,<br>last_searched</span></span>
+    <span class="box"><span class="t">RecencyTracker</span><span class="s">sliding-window<br>time buckets</span></span>
+    <span class="box"><span class="t">BatchWriter</span><span class="s">buffer &#8594; aggregate<br>&#8594; flush</span></span>
+  </div>
+</div>
+
+<h3>Read path — <code>GET /suggest</code></h3>
+<ol>
+  <li>Normalize the prefix (trim, lower-case) — handles mixed-case and blank input.</li>
+  <li>Build the cache key <code>"&lt;mode&gt;:&lt;prefix&gt;"</code> and query the distributed cache;
+      the consistent-hash ring maps the key to exactly one logical cache node.</li>
+  <li><b>Hit</b> &#8594; return the cached list (no database read). <b>Miss</b> &#8594; read candidate
+      rows from the SQLite store (indexed prefix range scan ordered by count).</li>
+  <li>In recency mode, blend each candidate's all-time count with its windowed recent
+      count, re-rank, and keep the top 10.</li>
+  <li>Store the result in the owning cache node (with TTL) and return it.</li>
+</ol>
+
+<h3>Write path — <code>POST /search</code></h3>
+<ol>
+  <li>Normalize the query.</li>
+  <li>Record it in the RecencyTracker (immediately affects trending and recency ranking).</li>
+  <li>Enqueue it in the BatchWriter — no synchronous database write.</li>
+  <li>A background loop aggregates repeated queries and writes them in one transaction
+      when the buffer reaches a size or time threshold, then invalidates the affected
+      cached prefixes.</li>
+</ol>
+
+<h3>Module map</h3>
+<pre>app/consistent_hash.py   consistent-hashing ring (virtual nodes)
+app/cache.py             distributed cache = N logical TTL + LRU nodes on the ring
+app/datastore.py         SQLite primary store (source of truth for counts)
+app/trending.py          sliding-window recency tracker
+app/batch_writer.py      buffered + aggregated background writes
+app/suggest.py           read/write orchestration + ranking
+app/metrics.py           latency percentiles
+app/main.py              FastAPI routes + startup wiring
+static/                  search UI (HTML / CSS / JS)
+scripts/load_dataset.py  dataset ingestion
+scripts/benchmark.py     performance report generator</pre>
+
+<!-- ============================================================ -->
+<h2 class="pagebreak">2. Dataset — source and loading instructions</h2>
+
+<p><b>Source:</b> Peter Norvig's n-gram frequency lists, derived from the
+<i>Google Web Trillion Word Corpus</i> — a real, open-source dataset of phrases with
+real frequency counts, freely downloadable with no login or account.</p>
+
+<table>
+  <tr><th>File</th><th>Contents</th><th>Entries</th><th>Size</th></tr>
+  <tr><td><code>count_2w.txt</code> (used)</td><td>Two-word phrases with counts</td><td>~250,000</td><td>~5.6 MB</td></tr>
+  <tr><td><code>count_1w.txt</code> (also supported)</td><td>Single words with counts</td><td>~333,000</td><td>~4.9 MB</td></tr>
+</table>
+
+<p>URL: <code>https://norvig.com/ngrams/count_2w.txt</code>. Each line is
+<code>phrase&lt;TAB&gt;count</code>. Both files exceed the 100,000-query minimum; this
+project loads <b>249,770 distinct queries</b>.</p>
+
+<h3>Loading instructions</h3>
+<pre>python3 -m venv .venv &amp;&amp; source .venv/bin/activate
+pip install -r requirements.txt
+
+# download the dataset (no login, ~5 MB)
+curl -o data/count_2w.txt https://norvig.com/ngrams/count_2w.txt
+
+# ingest into the SQLite store
+python scripts/load_dataset.py --source norvig --input data/count_2w.txt --reset</pre>
+
+<p>The loader lower-cases text, drops namespaced/non-text entries
+(e.g. <code>file:</code>, <code>special:</code>), and <b>aggregates duplicate queries
+by summing counts</b> — the "derive counts by aggregation" approach allowed by the
+assignment. Options: <code>--limit N</code> (keep top-N by count),
+<code>--min-count K</code> (drop the long tail), <code>--reset</code> (rebuild the DB).
+Other datasets are supported via <code>--source wikimedia</code> (page title + view
+count) or <code>--source csv</code> (a <code>query,count</code> file).</p>
+
+<figure>
+  <img src="file:///Users/gaurishukla/Desktop/HLD/docs/screenshots/01-dataset-loaded.png">
+  <figcaption>Ingestion: 249,770 distinct queries loaded into the SQLite store.</figcaption>
+</figure>
+
+<!-- ============================================================ -->
+<h2 class="pagebreak">3. API documentation</h2>
+
+<table>
+  <tr><th>Endpoint</th><th>Purpose</th><th>Behaviour</th></tr>
+  <tr><td><code>GET /suggest?q=&lt;prefix&gt;&amp;mode=basic|recency</code></td><td>Fetch suggestions</td>
+      <td>Up to 10 prefix-matching suggestions, sorted by ranking (count, or recency-blended).</td></tr>
+  <tr><td><code>POST /search</code> <code>{"query":"..."}</code></td><td>Submit a search</td>
+      <td>Returns <code>{"message":"Searched"}</code> and records the query.</td></tr>
+  <tr><td><code>GET /cache/debug?prefix=&lt;p&gt;</code></td><td>Debug cache routing</td>
+      <td>Shows which cache node owns the prefix key and whether it is a hit/miss.</td></tr>
+  <tr><td><code>GET /trending?n=10</code></td><td>Trending searches</td>
+      <td>Most-searched queries within the recency window.</td></tr>
+  <tr><td><code>GET /stats</code></td><td>Reporting</td>
+      <td>Latency percentiles, cache hit rate, DB read/write counts, batch write reduction.</td></tr>
+</table>
+
+<h3><code>GET /suggest</code></h3>
+<p>Rules: at most 10 results, each starting with the prefix, sorted descending. Prefix
+is trimmed and lower-cased (case-insensitive); empty or no-match input returns an empty
+list (not an error). <code>mode=basic</code> sorts by all-time count;
+<code>mode=recency</code> (default) uses recency-aware ranking.</p>
+<pre>GET /suggest?q=credit&amp;mode=recency
+{
+  "query": "credit", "normalized_prefix": "credit",
+  "mode": "recency", "cache": "miss",
+  "suggestions": [
+    {"query": "credit card", "count": 25786880, "recent_count": 0, "score": 25786880.0},
+    {"query": "credit cards", "count": 7774290, "recent_count": 0, "score": 7774290.0}
+  ]
+}</pre>
+
+<h3><code>POST /search</code></h3>
+<pre>POST /search        {"query": "credit score"}
+{ "message": "Searched" }</pre>
+<p>If the query exists its count is increased; otherwise it is inserted with an initial
+count. The update appears in trending immediately (recency window) and in stored counts
+after the next batch flush.</p>
+
+<h3><code>GET /cache/debug</code></h3>
+<pre>GET /cache/debug?prefix=credit
+{
+  "cache_key": "recency:credit",
+  "routing": {
+    "owner_node": "cache-3", "key_hash": "212506398...",
+    "vnode_position": "212760680...", "wrapped_around_ring": false,
+    "present": true, "expired": false, "would_be_cache_hit": true
+  }
+}</pre>
+
+<h3><code>GET /trending</code> &amp; <code>GET /stats</code></h3>
+<pre>GET /trending?n=10   ->  {"trending": [{"query": "credit score", "recent_count": 4}]}
+GET /stats           ->  {dataset_rows, suggest_latency{p50,p95,p99}, cache{hit_rate,nodes},
+                          datastore{db_reads,db_writes}, batch_writer{write_reduction_ratio}}</pre>
+
+<!-- ============================================================ -->
+<h2 class="pagebreak">4. Design choices and trade-offs</h2>
+
+<h3>Primary data store — SQLite</h3>
+<p>One table <code>queries(query PRIMARY KEY, count, last_searched)</code>. Queries are
+stored normalized so prefix lookups are case-insensitive. A prefix search is an
+<b>indexed range scan</b> (<code>query &gt;= prefix AND query &lt;= prefix+'￿'</code>)
+using the primary-key index; matched rows are ordered by count and the top 10 kept.
+<b>Trade-off:</b> ordering by count after the range scan means very short prefixes match
+many rows and cost more to sort — which is exactly what the cache in front of the store
+absorbs. SQLite was chosen because it is durable, serverless and runs anywhere (meeting
+"easy to run locally") while still allowing real read/write counts to be measured.</p>
+
+<h3>Distributed cache + consistent hashing</h3>
+<p>The cache is split across four logical nodes (<code>cache-0..3</code>), each an
+in-process store with <b>per-entry TTL</b> (default 30s) and <b>LRU eviction</b> (bounded
+memory). A hash ring with <b>150 virtual nodes per physical node</b> maps each
+<code>"&lt;mode&gt;:&lt;prefix&gt;"</code> key to one node. <b>Why consistent hashing:</b>
+compared with <code>hash % N</code>, it only reshuffles ~1/N of keys when a node is added
+or removed; virtual nodes keep each node's share of the key space even (measured
+distribution in §5). <b>Trade-off:</b> per-entry TTL accepts bounded staleness in exchange
+for far fewer store reads.</p>
+
+<h3>Cache freshness — TTL + targeted invalidation</h3>
+<p>Two mechanisms keep the cache fresh: a short TTL (a backstop so nothing is stale
+forever), and <b>targeted invalidation</b> — on each batch flush the cached suggestion
+lists for the prefixes of changed queries are deleted (up to a max prefix length).
+<b>Trade-off:</b> invalidating every prefix of every changed query is expensive, so we
+cap prefix depth and let TTL cover the rest — cheaper writes for slightly longer
+staleness on long prefixes.</p>
+
+<h3>Trending — recency-aware ranking</h3>
+<p>Recent searches are tracked in a <b>sliding window</b> split into time buckets; each
+search bumps the current bucket and a query's recent count is the sum across live buckets.
+Ranking blends popularity with recency:</p>
+<pre>score = all_time_count + recent_count &times; (RECENCY_BOOST_FRACTION &times; top_count)</pre>
+<p>Each recent search is worth a <b>fraction of the prefix's most popular count</b>
+(default 0.35), so the boost auto-scales to the data — it works whether counts are in the
+hundreds or the billions, which a fixed weight cannot. <b>Avoiding permanent over-ranking:</b>
+a query's contributions live only in the window's buckets, so a short spike's boost
+<b>decays automatically</b> as buckets expire. <b>Trade-offs (freshness vs latency vs
+complexity):</b> a shorter TTL/window is fresher but causes more misses and recomputation;
+a larger boost fraction lets recency dominate, a smaller one barely changes order. To
+re-rank correctly, recency mode pulls a wider candidate set (top 50 by count) before
+blending — a small extra read in exchange for correct ordering.</p>
+
+<div class="two">
+  <figure><img src="file:///Users/gaurishukla/Desktop/HLD/docs/screenshots/06-ranking-basic.png">
+    <figcaption>Basic ranking (by count): "credit score" is last (#10).</figcaption></figure>
+  <figure><img src="file:///Users/gaurishukla/Desktop/HLD/docs/screenshots/07-ranking-recency.png">
+    <figcaption>Recency ranking: after 4 searches "credit score" jumps to #1 (&#9650;4).</figcaption></figure>
+</div>
+
+<h3>Batch writes</h3>
+<p><code>POST /search</code> never writes to SQLite synchronously. Queries are appended to
+an in-memory buffer; a background loop flushes when the buffer reaches
+<code>BATCH_SIZE</code> (200) <b>or</b> <code>FLUSH_INTERVAL</code> (2s) elapses. On flush,
+repeated queries are <b>aggregated</b> (e.g. <code>{"credit score": +4}</code>) and applied
+in one transaction, then affected prefixes are invalidated. This collapses many search
+submissions into a few row writes (§5). <b>Failure trade-off:</b> the buffer is in memory,
+so a crash before a flush loses the not-yet-written increments (counts are slightly
+under-counted, never corrupted). The loss is bounded by the short flush interval and a
+final flush on graceful shutdown; stronger durability (a write-ahead log or a durable
+queue such as Kafka) would add latency and complexity — an acceptable trade-off for a
+popularity counter where small, rare losses do not matter.</p>
+
+<!-- ============================================================ -->
+<h2 class="pagebreak">5. Performance report</h2>
+
+<p><b>Method:</b> with the dataset of 249,770 queries loaded, <code>scripts/benchmark.py</code>
+issues a cold pass of prefix queries (cache filling, mostly misses) and a warm pass (the
+same prefixes, mostly hits), then fires 2,000 <code>POST /search</code> requests across 40
+distinct queries to measure batch write reduction. The same metrics are available live at
+<code>GET /stats</code>.</p>
+
+<h3>Suggestion latency</h3>
+<table>
+  <tr><th>Pass</th><th>avg</th><th>p50</th><th>p95</th><th>p99</th></tr>
+  <tr><td>Cold (cache filling, mostly misses)</td><td>0.88 ms</td><td>0.72 ms</td><td>1.74 ms</td><td>3.41 ms</td></tr>
+  <tr><td>Warm (cache hits)</td><td>0.54 ms</td><td>0.53 ms</td><td>0.63 ms</td><td>0.71 ms</td></tr>
+</table>
+<p>Cache hits cut p95 latency from ~1.74 ms to ~0.63 ms. The server-side
+<code>/stats</code> latency snapshot over all requests reported p50 0.03 ms, p95 0.66 ms,
+p99 2.29 ms.</p>
+
+<h3>Cache hit rate</h3>
+<p>Across the benchmark's cold + warm passes the measured hit rate was <b>~49%</b>. This
+is by construction (one all-miss pass followed by one all-hit pass over the same prefixes);
+in steady state with repeated hot prefixes the hit rate is higher. Per-node hits/misses are
+visible in <code>/stats</code>.</p>
+
+<h3>Database write reduction (batching)</h3>
+<table>
+  <tr><th>Metric</th><th>Value</th></tr>
+  <tr><td>Search requests submitted</td><td>2,000</td></tr>
+  <tr><td>Database rows written</td><td>~200</td></tr>
+  <tr><td>Write reduction</td><td><b>~90%</b></td></tr>
+  <tr><td>Flushes performed</td><td>8</td></tr>
+</table>
+<p>Aggregating repeated queries reduced 2,000 search submissions to ~200 row writes — about
+a <b>90% reduction</b> in database writes.</p>
+
+<h3>Consistent-hashing distribution</h3>
+<p>Routing 156 sample prefixes across the 4 nodes (ideal share ≈ 39 each) produced:
+<code>cache-0: 47, cache-1: 37, cache-2: 41, cache-3: 31</code> — an even spread, confirming
+the virtual-node design balances load. This is logged at startup.</p>
+
+<div class="two">
+  <figure><img src="file:///Users/gaurishukla/Desktop/HLD/docs/screenshots/02-consistent-hashing-logs.png">
+    <figcaption>Startup logs: ring layout + prefix routing distribution.</figcaption></figure>
+  <figure><img src="file:///Users/gaurishukla/Desktop/HLD/docs/screenshots/09-stats.png">
+    <figcaption>/stats: latency, cache hit rate, DB I/O, write reduction.</figcaption></figure>
+</div>
+
+<!-- ============================================================ -->
+<h2 class="pagebreak">Appendix — Working application screenshots</h2>
+
+<figure><img src="file:///Users/gaurishukla/Desktop/HLD/docs/screenshots/03-suggestions.png">
+  <figcaption>Typeahead suggestions for prefix "credit", sorted by count (≤10 results).</figcaption></figure>
+<div class="two">
+  <figure><img src="file:///Users/gaurishukla/Desktop/HLD/docs/screenshots/04-search-response.png">
+    <figcaption>Search submission returns the dummy <code>"Searched"</code> response.</figcaption></figure>
+  <figure><img src="file:///Users/gaurishukla/Desktop/HLD/docs/screenshots/05-trending.png">
+    <figcaption>Trending searches section after submissions.</figcaption></figure>
+</div>
+<figure><img src="file:///Users/gaurishukla/Desktop/HLD/docs/screenshots/08-cache-debug.png">
+  <figcaption>/cache/debug shows the consistent-hashing owner node for a prefix key.</figcaption></figure>
+
+</body>
+</html>

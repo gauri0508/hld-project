@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Search Typeahead</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="page">
+    <h1>Search Typeahead</h1>
+
+    <div class="mode-row">
+      <label>Ranking:</label>
+      <label><input type="radio" name="mode" value="recency" checked /> Recency-aware</label>
+      <label><input type="radio" name="mode" value="basic" /> Basic (count only)</label>
+    </div>
+
+    <div class="search-wrap">
+      <div class="search-box">
+        <input
+          id="search-input"
+          type="text"
+          autocomplete="off"
+          placeholder="Start typing a query…"
+          aria-label="Search"
+          aria-autocomplete="list"
+          aria-controls="suggestions"
+        />
+        <button id="search-button">Search</button>
+      </div>
+      <ul id="suggestions" class="suggestions" role="listbox" hidden></ul>
+      <div id="status" class="status" aria-live="polite"></div>
+    </div>
+
+    <div id="result" class="result" hidden></div>
+
+    <section class="trending">
+      <div class="trending-head">
+        <h2>Trending searches</h2>
+        <button id="refresh-trending" class="link-btn">refresh</button>
+      </div>
+      <ol id="trending-list" class="trending-list">
+        <li class="muted">No searches yet — submit a few to see trends.</li>
+      </ol>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

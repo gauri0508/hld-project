@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local data store + downloaded datasets (keep sample_queries.csv)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/pageviews*
+data/count_*.txt
+data/*.gz
+
+.DS_Store
